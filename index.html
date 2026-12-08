@@ -648,9 +648,12 @@ function checarAlertaOrcamento(obraId, apropriacao, valorNovo, orcamentoItens, c
    precisa que a origem já esteja com a composição correta no momento da saída.
 --------------------------------------------------------------- */
 function computeInvestidorComposicao(contasInvestidores, entries, movimentosInvestidores, transfersInvestidores, retiradasInvestidores) {
-  const comp = {}; // contaId -> { glover, investidor }
+  const comp = {}; // contaId -> { glover, investidor, reservas: { obraId: valor } }
   const porGasto = {}; // entryId -> { glover, investidor }
-  const ensure = (contaId) => { if (!comp[contaId]) comp[contaId] = { glover: 0, investidor: 0 }; return comp[contaId]; };
+  const ensure = (contaId) => { if (!comp[contaId]) comp[contaId] = { glover: 0, investidor: 0, reservas: {} }; return comp[contaId]; };
+  const somaRes = (c) => Object.values(c.reservas).reduce((t, v) => t + v, 0);
+  // mantém as reservas coerentes com o saldo do investidor (nunca maiores que ele)
+  const ajustaRes = (c) => { const t = somaRes(c); if (t > c.investidor + 1e-9) { const f = t > 0 ? Math.max(0, c.investidor) / t : 0; Object.keys(c.reservas).forEach((k) => { c.reservas[k] *= f; }); } };
 
   contasInvestidores.forEach((c) => {
     ensure(c.id).investidor = Number(c.saldoInicial) || 0;
@@ -659,14 +662,14 @@ function computeInvestidorComposicao(contasInvestidores, entries, movimentosInve
   const eventos = [];
   entries.forEach((e) => {
     if (e.origemTipo === "CONTA_INVESTIDOR" && e.tipo === "saida" && e.contaInvestidorId) {
-      eventos.push({ contaId: e.contaInvestidorId, kind: "gasto", valor: Number(e.valor) || 0, data: e.data, createdAt: e.createdAt || 0, refId: e.id });
+      eventos.push({ contaId: e.contaInvestidorId, kind: "gasto", valor: Number(e.valor) || 0, data: e.data, createdAt: e.createdAt || 0, refId: e.id, obraId: e.obraId || null });
     }
   });
   (movimentosInvestidores || []).forEach((m) => {
     eventos.push({
       contaId: m.contaInvestidorId,
       kind: m.origemAporte === "GLOVER" ? "aporteGlover" : "aporteInvestidor",
-      valor: Number(m.valor) || 0, data: m.data, createdAt: m.createdAt || 0, refId: m.id,
+      valor: Number(m.valor) || 0, data: m.data, createdAt: m.createdAt || 0, refId: m.id, obraId: m.obraId || null,
     });
   });
   (retiradasInvestidores || []).forEach((r) => {
@@ -686,18 +689,27 @@ function computeInvestidorComposicao(contasInvestidores, entries, movimentosInve
 
   eventos.forEach((ev) => {
     const c = ensure(ev.contaId);
-    if (ev.kind === "aporteInvestidor") { c.investidor += ev.valor; return; }
+    // Aporte do investidor vinculado a uma obra: fica RESERVADO para os gastos dessa obra (não se mistura ao dinheiro
+    // da Glover que sobrou na conta). Sem obra, entra no "saldo livre" e é consumido proporcionalmente, como antes.
+    if (ev.kind === "aporteInvestidor") { c.investidor += ev.valor; if (ev.obraId) c.reservas[ev.obraId] = (c.reservas[ev.obraId] || 0) + ev.valor; return; }
     if (ev.kind === "aporteGlover") { c.glover += ev.valor; return; }
     if (ev.kind === "retiradaGlover") { c.glover = Math.max(0, c.glover - ev.valor); return; }
-    if (ev.kind === "retiradaInvestidor") { c.investidor = Math.max(0, c.investidor - ev.valor); return; }
+    if (ev.kind === "retiradaInvestidor") { c.investidor = Math.max(0, c.investidor - ev.valor); ajustaRes(c); return; }
     if (ev.kind === "gasto") {
-      const total = c.glover + c.investidor;
-      const ratioGlover = total > 0 ? c.glover / total : 0;
-      const gloverParte = ev.valor * ratioGlover;
-      const investidorParte = ev.valor - gloverParte;
+      // 1) consome primeiro o que está reservado para a obra do gasto (parte do investidor)
+      const daReserva = Math.min(ev.valor, ev.obraId ? c.reservas[ev.obraId] || 0 : 0);
+      if (daReserva > 0) c.reservas[ev.obraId] -= daReserva;
+      c.investidor = Math.max(0, c.investidor - daReserva);
+      // 2) o restante sai do saldo livre (Glover + investidor não reservado), proporcionalmente
+      const resto = ev.valor - daReserva;
+      const invLivre = Math.max(0, c.investidor - somaRes(c));
+      const totalLivre = c.glover + invLivre;
+      const ratioGlover = totalLivre > 0 ? c.glover / totalLivre : 0;
+      const gloverParte = resto * ratioGlover;
+      const investidorResto = resto - gloverParte;
       c.glover = Math.max(0, c.glover - gloverParte);
-      c.investidor = Math.max(0, c.investidor - investidorParte);
-      porGasto[ev.refId] = { glover: gloverParte, investidor: investidorParte };
+      c.investidor = Math.max(0, c.investidor - Math.min(investidorResto, invLivre));
+      porGasto[ev.refId] = { glover: gloverParte, investidor: daReserva + investidorResto };
       return;
     }
     if (ev.kind === "transferOut") {
@@ -705,15 +717,19 @@ function computeInvestidorComposicao(contasInvestidores, entries, movimentosInve
       const ratioGlover = total > 0 ? c.glover / total : 0;
       const gloverParte = ev.valor * ratioGlover;
       const investidorParte = ev.valor - gloverParte;
+      const fracInv = c.investidor > 0 ? Math.min(1, investidorParte / c.investidor) : 0;
+      const resMov = {};
+      Object.keys(c.reservas).forEach((k) => { resMov[k] = c.reservas[k] * fracInv; c.reservas[k] -= resMov[k]; });
       c.glover = Math.max(0, c.glover - gloverParte);
       c.investidor = Math.max(0, c.investidor - investidorParte);
-      pendingTransfer[ev.refId] = { glover: gloverParte, investidor: investidorParte };
+      pendingTransfer[ev.refId] = { glover: gloverParte, investidor: investidorParte, reservas: resMov };
       return;
     }
     if (ev.kind === "transferIn") {
-      const parte = pendingTransfer[ev.refId] || { glover: 0, investidor: ev.valor };
+      const parte = pendingTransfer[ev.refId] || { glover: 0, investidor: ev.valor, reservas: {} };
       c.glover += parte.glover;
       c.investidor += parte.investidor;
+      Object.keys(parte.reservas || {}).forEach((k) => { c.reservas[k] = (c.reservas[k] || 0) + parte.reservas[k]; });
       return;
     }
   });
@@ -3273,6 +3289,16 @@ function ContasInvestidoresPage({ contasInvestidores, setContasInvestidores, inv
   // diferente a composição econômica (participação) — nunca o custo realizado da obra.
   // Exclui um aporte, uma retirada ou uma transferência a partir do extrato da conta. Tudo é
   // recalculado automaticamente (saldos, composição Glover x Investidor, saldo das contas bancárias).
+  // Vincula (ou desvincula) um aporte do investidor a uma obra: o valor passa a ser reservado para os gastos dessa obra.
+  const definirObraAporte = (id, obraId) => {
+    if (!podeAportar) return;
+    const m = movimentosInvestidores.find((x) => x.id === id);
+    if (!m || m.origemAporte === "GLOVER") return;
+    const conta = contasInvestidores.find((c) => c.id === m.contaInvestidorId);
+    setMovimentosInvestidores((prev) => prev.map((x) => (x.id === id ? { ...x, obraId: obraId || null } : x)));
+    const nomeO = (oid) => obras.find((o) => o.id === oid)?.nome || "sem obra";
+    logAudit?.({ tipoOperacao: "Obra do aporte em Conta Investidor", registroAlterado: `${conta?.nome || "—"} — aporte ${BRL(m.valor)} (${fmtDate(m.data)})`, valorAnterior: nomeO(m.obraId), valorNovo: nomeO(obraId) });
+  };
   const excluirMovimento = (kind, id) => {
     const conta = contasInvestidores.find((c) => c.id === detailContaId);
     if (kind === "aporte") {
@@ -3419,7 +3445,7 @@ function ContasInvestidoresPage({ contasInvestidores, setContasInvestidores, inv
           composicao={investidorComposicao?.porConta?.[detailContaId]}
           obras={obras}
           podeExcluirAporte={podeAportar} podeExcluirOutros={podeTransferir}
-          onDelete={excluirMovimento}
+          onDelete={excluirMovimento} onSetObra={definirObraAporte}
           onClose={() => setDetailContaId(null)}
         />
       )}
@@ -3427,7 +3453,7 @@ function ContasInvestidoresPage({ contasInvestidores, setContasInvestidores, inv
   );
 }
 
-function ContaInvestidorLancamentosModal({ conta, entries, aportes, retiradas, transfIn, transfOut, contasInvestidores, composicao, obras, onClose, onDelete, podeExcluirAporte = false, podeExcluirOutros = false }) {
+function ContaInvestidorLancamentosModal({ conta, entries, aportes, retiradas, transfIn, transfOut, contasInvestidores, composicao, obras, onClose, onDelete, onSetObra, podeExcluirAporte = false, podeExcluirOutros = false }) {
   const obraName = (id) => (id === SEM_OBRA ? "Administrativo / Custos internos" : obras.find((o) => o.id === id)?.nome || "—");
   const contaNome = (id) => contasInvestidores.find((c) => c.id === id)?.nome || "—";
 
@@ -3438,7 +3464,7 @@ function ContaInvestidorLancamentosModal({ conta, entries, aportes, retiradas, t
     })),
     ...aportes.map((m) => ({
       id: m.id, kind: "aporte", data: m.data, tipo: m.origemAporte === "GLOVER" ? "Aporte Glover" : "Aporte", descricao: m.descricao || "Aporte de recursos", fornecedor: "—",
-      obraId: m.obraId || null, apropriacao: "—", valor: Math.abs(m.valor), createdAt: m.createdAt || 0,
+      obraId: m.obraId || null, apropriacao: "—", valor: Math.abs(m.valor), createdAt: m.createdAt || 0, origemAporte: m.origemAporte,
     })),
     ...(retiradas || []).map((r) => ({
       id: r.id, kind: "retirada", data: r.data, tipo: r.tipo === "GLOVER" ? "Retirada Glover" : "Retirada Investidor",
@@ -3496,7 +3522,9 @@ function ContaInvestidorLancamentosModal({ conta, entries, aportes, retiradas, t
                 <td><Badge tone={m.valor >= 0 ? "green" : "red"}>{m.tipo}</Badge></td>
                 <td className="gf-td-desc" title={m.descricao}>{m.descricao || "—"}</td>
                 <td>{m.fornecedor || "—"}</td>
-                <td>{m.obraId ? obraName(m.obraId) : "—"}</td>
+                <td>{m.kind === "aporte" && m.origemAporte !== "GLOVER" && podeExcluirAporte && onSetObra
+                  ? <select value={m.obraId || ""} title="Obra do aporte (reserva o valor para gastos desta obra)" onChange={(e) => onSetObra(m.id, e.target.value || null)} style={{ maxWidth: 170 }}><option value="">— sem obra —</option>{obras.map((o) => <option key={o.id} value={o.id}>{o.nome}</option>)}</select>
+                  : (m.obraId ? obraName(m.obraId) : "—")}</td>
                 <td>{m.apropriacao || "—"}</td>
                 <td className={`num mono ${m.valor >= 0 ? "pos" : "neg"}`}>{m.valor >= 0 ? "+" : "−"} {BRL(Math.abs(m.valor))}</td>
                 <td className="num mono">{BRL(m.saldoApos)}</td>
@@ -3568,7 +3596,7 @@ function AporteInvestidorModal({ contas, accounts, obras, onClose, onSave }) {
     onSave({
       contaInvestidorId: f.contaInvestidorId, origemAporte: f.origemAporte,
       contaGloverId: f.origemAporte === "GLOVER" ? f.contaGloverId : null,
-      obraId: f.origemAporte === "GLOVER" ? (f.obraId || null) : null,
+      obraId: f.obraId || null,
       valor: Number(f.valor), data: f.data, descricao: f.descricao,
     });
   };
@@ -3601,6 +3629,14 @@ function AporteInvestidorModal({ contas, accounts, obras, onClose, onSave }) {
               </select>
             </Field>
           </>
+        )}
+        {f.origemAporte === "INVESTIDOR" && (
+          <Field label="Obra do aporte" hint="Recomendado. O valor fica reservado para gastos desta obra e é consumido primeiro por eles — sem se misturar ao saldo da Glover que sobrou na conta" className="gf-span-2">
+            <select value={f.obraId} onChange={(e) => upd({ obraId: e.target.value })}>
+              <option value="">Sem obra específica (consumo proporcional ao saldo da conta)</option>
+              {obras.map((o) => <option key={o.id} value={o.id}>{o.nome}</option>)}
+            </select>
+          </Field>
         )}
         <Field label="Valor do aporte (R$)"><input type="number" min="0.01" step="0.01" required value={f.valor} onChange={(e) => upd({ valor: e.target.value })} /></Field>
         <Field label="Data"><input type="date" required value={f.data} onChange={(e) => upd({ data: e.target.value })} /></Field>
@@ -16487,6 +16523,7 @@ input:focus, select:focus, textarea:focus{ outline:2px solid var(--gf-accent); o
   .gf-topbar{ padding:16px; }
 }
 `;
+
 const rootEl = document.getElementById("root");
 const root = createRoot(rootEl);
 root.render(<App />);
