@@ -15960,10 +15960,12 @@ const EXP_BRL_RE = /^([-−–+]\s*)?(R\$\s*)?([-−–]\s*)?\d{1,3}(\.\d{3})*,\
 function expParseCell(txt) {
   const t = (txt || "").trim();
   if (!t) return { tipo: "texto", v: "" };
-  if (/^R\$/.test(t) || /^[-−–]\s*R\$/.test(t)) {
-    const neg = /^[-−–]/.test(t);
-    const n = Number(t.replace(/[^\d,]/g, "").replace(",", "."));
-    if (!isNaN(n) && /\d,\d{2}$/.test(t)) return { tipo: "moeda", v: neg ? -n : n };
+  // valores em reais, com ou sem sinal antes/depois do "R$" (ex.: "R$ 1.234,56", "+ R$100,00", "− R$ 50,00", "R$ -50,00")
+  const mm = t.match(/^([+\-−–])?\s*R\$\s*([+\-−–])?\s*(\d{1,3}(?:\.\d{3})+|\d+),(\d{2})$/);
+  if (mm) {
+    const n = Number(mm[3].replace(/\./g, "") + "." + mm[4]);
+    const neg = (mm[1] && mm[1] !== "+") || (mm[2] && mm[2] !== "+");
+    return { tipo: "moeda", v: neg ? -n : n };
   }
   const md = t.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
   if (md) return { tipo: "data", v: new Date(Date.UTC(+md[3], +md[2] - 1, +md[1])), txt: t };
