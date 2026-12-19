@@ -1247,6 +1247,43 @@ function SearchableSelect({ value, onChange, options, placeholder = "Buscar…",
 // Campo de Apropriação centralizado: fica bloqueado até Centro de Custo + Fornecedor serem
 // escolhidos; depois mostra só as apropriações compatíveis com os dois; permite adicionar uma
 // apropriação excepcional (via "+") válida somente para este lançamento específico.
+// Mescla de 3 vias para o salvamento compartilhado: "base" = o último estado remoto que esta tela conhecia,
+// "local" = o que esta tela quer gravar, "remote" = o que está no banco agora (pode ter sido gravado por outra pessoa
+// nesse meio-tempo). Evita que o salvamento de uma pessoa apague o que outra acabou de fazer (ex.: aprovações).
+// Para listas de registros com "id": cada registro alterado/criado/excluído localmente prevalece; o restante vem do banco.
+function mergeEstadoCompartilhado(base, local, remote) {
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const ehListaComId = (v) => Array.isArray(v) && v.length > 0 && v.every((x) => x && typeof x === "object" && x.id !== undefined);
+  const out = {};
+  const chaves = new Set([...Object.keys(local || {}), ...Object.keys(remote || {})]);
+  chaves.forEach((k) => {
+    const b = base ? base[k] : undefined, l = local[k], r = remote ? remote[k] : undefined;
+    if (eq(l, b)) { out[k] = r === undefined ? l : r; return; }       // nada mudou aqui localmente: vale o banco
+    if (eq(r, b) || r === undefined) { out[k] = l; return; }          // só mudou aqui: vale o local
+    const listas = (Array.isArray(l) || l === undefined) && (Array.isArray(r) || r === undefined) && (Array.isArray(b) || b === undefined);
+    if (listas && (ehListaComId(l) || ehListaComId(r) || ehListaComId(b))) {
+      const L = Array.isArray(l) ? l : [], R = Array.isArray(r) ? r : [], B = Array.isArray(b) ? b : [];
+      const mapa = (arr) => { const m = new Map(); arr.forEach((x) => m.set(x.id, x)); return m; };
+      const mB = mapa(B), mL = mapa(L), mR = mapa(R);
+      const alteradoLocal = (id) => { const x = mL.get(id), y = mB.get(id); return (x === undefined) !== (y === undefined) || (x !== undefined && !eq(x, y)); };
+      const res = [];
+      const vistos = new Set();
+      L.forEach((x) => { if (!mB.has(x.id)) { res.push(x); vistos.add(x.id); } });          // criados localmente (ficam no topo, como no app)
+      R.forEach((x) => {
+        if (vistos.has(x.id)) return;
+        vistos.add(x.id);
+        if (alteradoLocal(x.id)) { if (mL.has(x.id)) res.push(mL.get(x.id)); }              // alterado ou excluído localmente
+        else res.push(x);                                                                      // sem mudança local: versão do banco
+      });
+      L.forEach((x) => { if (!vistos.has(x.id)) { vistos.add(x.id); if (alteradoLocal(x.id)) res.push(x); } }); // existiam só localmente e foram alterados
+      out[k] = res;
+      return;
+    }
+    out[k] = l;                                                       // conflito em valor simples/objeto: vale o local
+  });
+  return out;
+}
+
 function ApropriacaoField({ value, onChange, centroCustoId, centroCustoPreenchido, fornecedorNome, apropriacoesGlobais, orcamentoItens, fornecedoresCadastro, excecoes, onAddExcecao, error }) {
   const [addingExcecao, setAddingExcecao] = useState(false);
   const [novaExcecao, setNovaExcecao] = useState("");
@@ -1351,6 +1388,8 @@ export default function App() {
   const firstLoad = useRef(true);
   const firstLoadSession = useRef(true);
   const lastRemoteJson = useRef(null);
+  const salvandoRef = useRef(0);      // incrementa a cada gravação concluída
+  const pendenteLocalRef = useRef(false); // há alteração local ainda não gravada
 
   const applyRemoteData = (d) => {
     setAccounts(d.accounts || []);
@@ -1460,21 +1499,39 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
     if (firstLoad.current) { firstLoad.current = false; return; }
+    pendenteLocalRef.current = true;
+    let cancelado = false;
     const t = setTimeout(async () => {
       try {
         // Sessão de investidor é estritamente somente leitura: nunca grava no banco compartilhado.
-        if (isInvestidor(usuarios.find((u) => u.id === currentUserId))) return;
-        const json = JSON.stringify({ accounts, obras, apropriacoes, entries, transfers, fornecedoresSeed, fornecedoresCadastro, socios, movimentosSocios, contasInvestidores, movimentosInvestidores, transfersInvestidores, retiradasInvestidores, contasPagar, orcamentoItens, dividas, investimentos, disciplinas, planejamentosSemanais, programacoesPagamento, contratosFornecedor, impostos: imp, funcionarios, apontamentosFunc, feriadosFunc, fechamentosQuinzena, adiantamentosFunc, cartoesCredito, lancamentosCartao, faturasCartao, gerContasPagar, gerDepositos, gerReembolsos, gerRemessas, usuarios, auditLog });
-        if (json === lastRemoteJson.current) return;
+        if (isInvestidor(usuarios.find((u) => u.id === currentUserId))) { pendenteLocalRef.current = false; return; }
+        const localObj = { accounts, obras, apropriacoes, entries, transfers, fornecedoresSeed, fornecedoresCadastro, socios, movimentosSocios, contasInvestidores, movimentosInvestidores, transfersInvestidores, retiradasInvestidores, contasPagar, orcamentoItens, dividas, investimentos, disciplinas, planejamentosSemanais, programacoesPagamento, contratosFornecedor, impostos: imp, funcionarios, apontamentosFunc, feriadosFunc, fechamentosQuinzena, adiantamentosFunc, cartoesCredito, lancamentosCartao, faturasCartao, gerContasPagar, gerDepositos, gerReembolsos, gerRemessas, usuarios, auditLog };
+        let json = JSON.stringify(localObj);
+        if (json === lastRemoteJson.current) { pendenteLocalRef.current = false; return; }
+        // Antes de gravar, confere se outra pessoa gravou algo novo e mescla — assim um salvamento nunca desfaz o trabalho alheio.
+        let mesclou = null;
+        try {
+          const cur = await window.storage.get(STORAGE_KEY, true);
+          if (cancelado) return;
+          if (cur && cur.value && cur.value !== lastRemoteJson.current) {
+            const base = lastRemoteJson.current ? JSON.parse(lastRemoteJson.current) : null;
+            mesclou = mergeEstadoCompartilhado(base, localObj, JSON.parse(cur.value));
+            json = JSON.stringify(mesclou);
+          }
+        } catch (e) { /* sem conseguir conferir: segue com a gravação normal */ }
+        if (cancelado) return;
         await window.storage.set(STORAGE_KEY, json, true);
         lastRemoteJson.current = json;
+        salvandoRef.current += 1;
+        pendenteLocalRef.current = false;
+        if (mesclou) applyRemoteData(mesclou);   // traz para a tela o que veio das outras pessoas
         setSavedTick(Date.now());
         setSaveError(null);
       } catch (e) {
         setSaveError((e && e.message) || "Erro ao salvar os dados compartilhados");
       }
     }, 350);
-    return () => clearTimeout(t);
+    return () => { cancelado = true; clearTimeout(t); };
   }, [accounts, obras, apropriacoes, entries, transfers, fornecedoresSeed, fornecedoresCadastro, socios, movimentosSocios, contasInvestidores, movimentosInvestidores, transfersInvestidores, retiradasInvestidores, contasPagar, orcamentoItens, dividas, investimentos, disciplinas, planejamentosSemanais, programacoesPagamento, contratosFornecedor, imp, funcionarios, apontamentosFunc, feriadosFunc, fechamentosQuinzena, adiantamentosFunc, cartoesCredito, lancamentosCartao, faturasCartao, gerContasPagar, gerDepositos, gerReembolsos, gerRemessas, usuarios, auditLog, ready]);
 
   // Verifica periodicamente se alguém da equipe salvou algo novo, e atualiza a tela sozinho
@@ -1483,7 +1540,12 @@ export default function App() {
     if (!ready) return;
     const interval = setInterval(async () => {
       try {
+        // Não aplica dados do banco se há alteração local ainda não gravada, nem respostas "velhas"
+        // (requisições iniciadas antes de uma gravação recente): isso fazia lançamentos aprovados voltarem a pendentes.
+        if (pendenteLocalRef.current) return;
+        const seq = salvandoRef.current;
         const res = await window.storage.get(STORAGE_KEY, true);
+        if (pendenteLocalRef.current || seq !== salvandoRef.current) return;
         if (res && res.value && res.value !== lastRemoteJson.current) {
           lastRemoteJson.current = res.value;
           applyRemoteData(JSON.parse(res.value));
