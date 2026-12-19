@@ -155,7 +155,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  ResponsiveContainer, LineChart, Line, BarChart, Bar, PieChart, Pie, Cell,
+  ResponsiveContainer, LineChart, Line, BarChart, Bar, PieChart, Pie, Cell, ComposedChart, ReferenceLine,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend,
 } from "recharts";
 import * as XLSX from "xlsx";
@@ -9762,6 +9762,152 @@ function InvestimentoDetailModal({ investimento, obraName, accounts, onClose }) 
 
 const PRO_LABORE_PADRAO = 10000;
 
+// Ganho do sócio no mês = pró-labore + retiradas − aportes (o que ele efetivamente levou da empresa, descontado o que colocou nela).
+const SOCIO_CORES = ["#2F8F5B", "#C98A00", "#3B6EA5", "#8C5BA8", "#B5533C"];
+function SocioGanhoMensal({ socios, movimentos }) {
+  const [modo, setModo] = useState("mes"); // mes | acumulado
+  const [socioSel, setSocioSel] = useState(""); // "" = comparar todos
+  const [periodo, setPeriodo] = useState("12"); // 12 | tudo
+  const hojeKey = monthKey(todayISO());
+
+  const meses = useMemo(() => {
+    const datas = movimentos.map((m) => monthKey(m.data)).filter(Boolean).sort();
+    if (!datas.length) return [];
+    let ini = datas[0];
+    const fim = datas[datas.length - 1] > hojeKey ? datas[datas.length - 1] : hojeKey;
+    const out = [];
+    let [y, mo] = ini.split("-").map(Number);
+    while (`${y}-${String(mo).padStart(2, "0")}` <= fim) {
+      out.push(`${y}-${String(mo).padStart(2, "0")}`);
+      mo += 1; if (mo > 12) { mo = 1; y += 1; }
+    }
+    return out;
+  }, [movimentos, hojeKey]);
+
+  // dados completos (para o acumulado correto, o acumulado sempre parte do primeiro lançamento)
+  const dados = useMemo(() => {
+    const acum = {};
+    return meses.map((mk) => {
+      const row = { mes: mk, label: monthLabel(mk) };
+      let total = 0, totalAc = 0;
+      socios.forEach((p) => {
+        let pl = 0, ret = 0, ap = 0;
+        movimentos.forEach((m) => {
+          if (m.socioId !== p.id || monthKey(m.data) !== mk) return;
+          const v = Number(m.valor) || 0;
+          if (m.tipo === "pro-labore") pl += v; else if (m.tipo === "aporte") ap += v; else ret += v;
+        });
+        const ganho = pl + ret - ap;
+        acum[p.id] = (acum[p.id] || 0) + ganho;
+        row[`pl_${p.id}`] = pl; row[`ret_${p.id}`] = ret; row[`ap_${p.id}`] = -ap;
+        row[`ganho_${p.id}`] = ganho; row[`acum_${p.id}`] = acum[p.id];
+        total += ganho; totalAc += acum[p.id];
+      });
+      row.ganho_total = total; row.acum_total = totalAc;
+      return row;
+    });
+  }, [meses, socios, movimentos]);
+
+  const vis = periodo === "12" ? dados.slice(-12) : dados;
+  const lista = socioSel ? socios.filter((p) => p.id === socioSel) : socios;
+  const tickK = (v) => `${(v / 1000).toFixed(0)}k`;
+  const tip = { formatter: (v) => BRL(v), contentStyle: { fontFamily: "var(--gf-font-mono)", fontSize: 12, borderRadius: 8, border: "1px solid var(--gf-border)" } };
+  const totais = useMemo(() => {
+    const t = {};
+    socios.forEach((p) => {
+      t[p.id] = vis.reduce((a, r) => ({ pl: a.pl + r[`pl_${p.id}`], ret: a.ret + r[`ret_${p.id}`], ap: a.ap + -r[`ap_${p.id}`], ganho: a.ganho + r[`ganho_${p.id}`] }), { pl: 0, ret: 0, ap: 0, ganho: 0 });
+    });
+    return t;
+  }, [vis, socios]);
+
+  if (!meses.length) return null;
+  return (
+    <section className="gf-card">
+      <div className="gf-card-head">
+        <h2>Ganho de cada sócio mês a mês</h2>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <select value={socioSel} onChange={(e) => setSocioSel(e.target.value)}>
+            <option value="">Comparar todos os sócios</option>
+            {socios.map((p) => <option key={p.id} value={p.id}>{p.nome}</option>)}
+          </select>
+          <select value={periodo} onChange={(e) => setPeriodo(e.target.value)}>
+            <option value="12">Últimos 12 meses</option><option value="tudo">Todo o período</option>
+          </select>
+          <div className="gf-segmented">
+            <button className={modo === "mes" ? "is-active" : ""} onClick={() => setModo("mes")}>Ganho no mês</button>
+            <button className={modo === "acumulado" ? "is-active" : ""} onClick={() => setModo("acumulado")}>Acumulado</button>
+          </div>
+        </div>
+      </div>
+      <div className="gf-balance-banner is-ok" style={{ marginBottom: 10 }}>
+        <strong>Como ler:</strong>
+        <span><b>Ganho = Pró-labore + Retiradas − Aportes.</b> É quanto o sócio levou da empresa no mês, já descontando o que ele colocou nela. Barra para cima = o sócio recebeu mais do que aportou; barra para baixo = aportou mais do que recebeu.</span>
+      </div>
+      <div className="gf-chart-box">
+        <ResponsiveContainer width="100%" height={300}>
+          {modo === "acumulado" ? (
+            <LineChart data={vis} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
+              <CartesianGrid stroke="var(--gf-border)" vertical={false} />
+              <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--gf-muted)" }} axisLine={{ stroke: "var(--gf-border)" }} tickLine={false} />
+              <YAxis tick={{ fontSize: 11, fill: "var(--gf-muted)" }} axisLine={false} tickLine={false} tickFormatter={tickK} width={44} />
+              <Tooltip {...tip} /><Legend wrapperStyle={{ fontSize: 12 }} />
+              <ReferenceLine y={0} stroke="var(--gf-muted)" />
+              {lista.map((p) => <Line key={p.id} type="monotone" dataKey={`acum_${p.id}`} name={`${p.nome} (acumulado)`} stroke={SOCIO_CORES[socios.indexOf(p) % SOCIO_CORES.length]} strokeWidth={2.5} dot={{ r: 3 }} />)}
+            </LineChart>
+          ) : socioSel ? (
+            <ComposedChart data={vis} stackOffset="sign" margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
+              <CartesianGrid stroke="var(--gf-border)" vertical={false} />
+              <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--gf-muted)" }} axisLine={{ stroke: "var(--gf-border)" }} tickLine={false} />
+              <YAxis tick={{ fontSize: 11, fill: "var(--gf-muted)" }} axisLine={false} tickLine={false} tickFormatter={tickK} width={44} />
+              <Tooltip {...tip} /><Legend wrapperStyle={{ fontSize: 12 }} />
+              <ReferenceLine y={0} stroke="var(--gf-muted)" />
+              <Bar stackId="a" dataKey={`pl_${socioSel}`} name="Pró-labore" fill="#2F8F5B" />
+              <Bar stackId="a" dataKey={`ret_${socioSel}`} name="Retiradas" fill="#3B6EA5" />
+              <Bar stackId="a" dataKey={`ap_${socioSel}`} name="Aportes (negativo)" fill="#B5533C" />
+              <Line type="monotone" dataKey={`ganho_${socioSel}`} name="Ganho do mês" stroke="#1B2B24" strokeWidth={2.5} dot={{ r: 3 }} />
+            </ComposedChart>
+          ) : (
+            <BarChart data={vis} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
+              <CartesianGrid stroke="var(--gf-border)" vertical={false} />
+              <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--gf-muted)" }} axisLine={{ stroke: "var(--gf-border)" }} tickLine={false} />
+              <YAxis tick={{ fontSize: 11, fill: "var(--gf-muted)" }} axisLine={false} tickLine={false} tickFormatter={tickK} width={44} />
+              <Tooltip {...tip} /><Legend wrapperStyle={{ fontSize: 12 }} />
+              <ReferenceLine y={0} stroke="var(--gf-muted)" />
+              {socios.map((p, i) => <Bar key={p.id} dataKey={`ganho_${p.id}`} name={p.nome} fill={SOCIO_CORES[i % SOCIO_CORES.length]} radius={[4, 4, 0, 0]} />)}
+            </BarChart>
+          )}
+        </ResponsiveContainer>
+      </div>
+      <div className="gf-table-wrap" style={{ marginTop: 12 }}>
+        <ExportableTable className="gf-table">
+          <thead>
+            {socioSel ? (
+              <tr><th>Mês</th><th className="num">Pró-labore</th><th className="num">+ Retiradas</th><th className="num">− Aportes</th><th className="num">= Ganho do mês</th><th className="num">Acumulado</th></tr>
+            ) : (
+              <tr><th>Mês</th>{socios.map((p) => <th key={p.id} className="num">{p.nome} — ganho</th>)}{socios.map((p) => <th key={"a" + p.id} className="num">{p.nome} — acumulado</th>)}</tr>
+            )}
+          </thead>
+          <tbody>
+            {[...vis].reverse().map((r) => socioSel ? (
+              <tr key={r.mes}><td>{r.label}</td><td className="num mono">{BRL(r[`pl_${socioSel}`])}</td><td className="num mono">{BRL(r[`ret_${socioSel}`])}</td><td className="num mono neg">{BRL(-r[`ap_${socioSel}`])}</td><td className={`num mono ${r[`ganho_${socioSel}`] < 0 ? "neg" : "pos"}`}><b>{BRL(r[`ganho_${socioSel}`])}</b></td><td className="num mono">{BRL(r[`acum_${socioSel}`])}</td></tr>
+            ) : (
+              <tr key={r.mes}><td>{r.label}</td>{socios.map((p) => <td key={p.id} className={`num mono ${r[`ganho_${p.id}`] < 0 ? "neg" : ""}`}>{BRL(r[`ganho_${p.id}`])}</td>)}{socios.map((p) => <td key={"a" + p.id} className="num mono">{BRL(r[`acum_${p.id}`])}</td>)}</tr>
+            ))}
+          </tbody>
+          <tfoot>
+            {socioSel ? (
+              <tr><td><b>Total do período</b></td><td className="num mono"><b>{BRL(totais[socioSel].pl)}</b></td><td className="num mono"><b>{BRL(totais[socioSel].ret)}</b></td><td className="num mono"><b>{BRL(totais[socioSel].ap)}</b></td><td className="num mono"><b>{BRL(totais[socioSel].ganho)}</b></td><td></td></tr>
+            ) : (
+              <tr><td><b>Total do período</b></td>{socios.map((p) => <td key={p.id} className="num mono"><b>{BRL(totais[p.id].ganho)}</b></td>)}{socios.map((p) => <td key={"a" + p.id}></td>)}</tr>
+            )}
+          </tfoot>
+        </ExportableTable>
+      </div>
+      <p className="gf-field-hint" style={{ marginTop: 8 }}>O acumulado soma desde o primeiro lançamento de sócio, mesmo quando a tela mostra apenas os últimos 12 meses. Considera todos os lançamentos de sócios (aportes, retiradas e pró-labore).</p>
+    </section>
+  );
+}
+
 function SociosPage({ socios, setSocios, socioStats, movimentos, setMovimentos, accounts, currentUser, logAudit }) {
   const [showNew, setShowNew] = useState(false);
   const [editingMov, setEditingMov] = useState(null);
@@ -9935,6 +10081,8 @@ function SociosPage({ socios, setSocios, socioStats, movimentos, setMovimentos, 
           </ResponsiveContainer>
         </div>
       </section>
+
+      <SocioGanhoMensal socios={socios} movimentos={movimentos} />
 
       <section className="gf-card">
         <div className="gf-card-head"><h2>Movimentações</h2></div>
